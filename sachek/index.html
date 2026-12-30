@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="ka">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>საჩეკი — ტემპერატურა და ტენი</title>
+<link rel="icon" href="../image/logo.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+Georgian:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root { --ink:#26302b; --muted:#5d6862; --line:#d8ddd9; --temp:#b4471f; --hum:#1f6a8c; --bad:#a81e1e; --good:#22693f; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:#f0f2f5; color:var(--ink); font-family:'Noto Serif Georgian',serif; }
+  main { max-width:900px; margin:0 auto; padding:20px 16px 40px; }
+  header { display:flex; flex-wrap:wrap; gap:6px 16px; align-items:baseline; justify-content:space-between; margin-bottom:16px; }
+  h1 { font-size:1.5rem; margin:0; }
+  #status { font-weight:600; color:var(--muted); }
+  #status.good { color:var(--good); }
+  #status.bad { color:var(--bad); }
+  #alarm { display:none; background:var(--bad); color:#fff; border-radius:12px; padding:14px 16px; margin-bottom:16px; font-weight:600; line-height:1.5; }
+  #alarm.on { display:block; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:16px; }
+  .card, .panel { background:#fff; border-radius:12px; padding:18px; }
+  .card { border:3px solid transparent; min-width:0; }
+  .card.bad { border-color:var(--bad); }
+  .card h2, .panel h2 { font-size:1rem; margin:0; color:var(--muted); }
+  .num { font-size:clamp(3.4rem,17vw,5rem); font-weight:600; line-height:1.25; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .num small { font-size:.4em; }
+  #temp .num { color:var(--temp); } #hum .num { color:var(--hum); }
+  .stale .num { color:#8b938e; }
+  .range { font-size:.9rem; color:var(--muted); min-height:1.5em; }
+  canvas { display:block; width:100%; height:150px; margin-top:8px; }
+  .panel { margin-top:16px; }
+  .row { display:flex; flex-wrap:wrap; gap:12px 20px; align-items:end; margin-top:12px; }
+  fieldset { border:0; padding:0; margin:0; }
+  legend { font-size:.9rem; padding:0; margin-bottom:4px; }
+  input[type=number] { width:84px; font:inherit; padding:8px; border:1px solid #8d9791; border-radius:8px; }
+  button { font:inherit; font-weight:600; padding:10px 16px; border-radius:8px; border:1px solid var(--ink); background:#fff; color:var(--ink); cursor:pointer; }
+  button[aria-pressed=true] { background:var(--good); border-color:var(--good); color:#fff; }
+  :focus-visible { outline:3px solid #2b6fd6; outline-offset:2px; }
+  .note { font-size:.9rem; color:var(--muted); line-height:1.6; margin:12px 0 0; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>საჩეკი</h1><div id="status" role="status">უკავშირდება…</div></header>
+  <div id="alarm" role="alert"></div>
+  <div class="cards">
+    <section class="card stale" id="temp"><h2>ტემპერატურა</h2><div class="num"><span>--</span> <small>°C</small></div><div class="range"></div><canvas aria-label="ტემპერატურის გრაფიკი"></canvas></section>
+    <section class="card stale" id="hum"><h2>ტენი</h2><div class="num"><span>--</span> <small>%</small></div><div class="range"></div><canvas aria-label="ტენის გრაფიკი"></canvas></section>
+  </div>
+  <section class="panel">
+    <h2>განგაში</h2>
+    <div class="row">
+      <fieldset><legend>ტემპერატურა, °C</legend><input type="number" step="0.1" id="tLo" aria-label="ტემპერატურა, მინიმუმი"> – <input type="number" step="0.1" id="tHi" aria-label="ტემპერატურა, მაქსიმუმი"></fieldset>
+      <fieldset><legend>ტენი, %</legend><input type="number" step="1" id="hLo" aria-label="ტენი, მინიმუმი"> – <input type="number" step="1" id="hHi" aria-label="ტენი, მაქსიმუმი"></fieldset>
+      <button id="toggle" aria-pressed="false">განგაშის ჩართვა</button>
+    </div>
+    <p class="note">განგაში და ხმა მუშაობს მხოლოდ მაშინ, როცა ეს გვერდი გახსნილია. ზღვრები და გრაფიკი ინახება ამ მოწყობილობაზე.</p>
+  </section>
+</main>
+<script src="mqtt.min.js"></script>
+<script>
+(function () {
+  var BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+  var SENSORS = {
+    temp: { topic: 'sachek7x9k/temp', min: -40, max: 125, digits: 1, color: '#b4471f', name: 'ტემპერატურა', unit: ' °C' },
+    hum:  { topic: 'sachek7x9k/hum',  min: 0,   max: 100, digits: 1, color: '#1f6a8c', name: 'ტენი', unit: ' %' }
+  };
+  var STALE = 15000, STEP = 10000, KEEP = 6 * 3600000;
+  var $ = function (id) { return document.getElementById(id); };
+  function read(k, d) { try { return JSON.parse(localStorage.getItem(k)) || d; } catch (e) { return d; } }
+  function write(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+
+  var last = {}, hist = read('sachek-hist', { temp: [], hum: [] });
+  var cfg = read('sachek-cfg', { tLo: 36.5, tHi: 37.8, hLo: 45, hHi: 80, on: false });
+  var connected = false, audio = null, started = Date.now();
+
+  ['tLo', 'tHi', 'hLo', 'hHi'].forEach(function (k) {
+    $(k).value = cfg[k];
+    $(k).addEventListener('change', function () {
+      cfg[k] = $(k).value === '' ? null : Number($(k).value);
+      write('sachek-cfg', cfg); render();
+    });
+  });
+  function unlock() {
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
+  }
+  document.addEventListener('pointerdown', unlock);
+  $('toggle').addEventListener('click', function () {
+    cfg.on = !cfg.on; write('sachek-cfg', cfg); unlock(); if (cfg.on) beep(); render();
+  });
+  function beep() {
+    if (!audio || audio.state !== 'running') return;
+    var o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = 880; g.gain.value = 0.3; o.connect(g); g.connect(audio.destination);
+    o.start(); o.stop(audio.currentTime + 0.5);
+  }
+
+  function take(key, text) {
+    var s = SENSORS[key], v = Number(text), now = Date.now();
+    if (text.trim() === '' || !isFinite(v) || v < s.min || v > s.max) return;
+    last[key] = { v: v, at: now };
+    var h = hist[key], p = h[h.length - 1];
+    if (!p || now - p[0] >= STEP) {
+      h.push([now, v]);
+      while (h.length && now - h[0][0] > KEEP) h.shift();
+      write('sachek-hist', hist); draw(key);
+    }
+    render();
+  }
+
+  function draw(key) {
+    var c = $(key).querySelector('canvas'), h = hist[key], s = SENSORS[key];
+    var w = c.clientWidth, ht = c.clientHeight, r = window.devicePixelRatio || 1;
+    c.width = w * r; c.height = ht * r;
+    var x = c.getContext('2d'); x.scale(r, r);
+    x.font = "12px 'Noto Serif Georgian',serif"; x.fillStyle = '#5d6862';
+    if (h.length < 2) { x.fillText('გრაფიკი შეივსება, სანამ გვერდი ღიაა', 0, ht / 2); return; }
+    var vs = h.map(function (p) { return p[1]; });
+    var lo = Math.min.apply(null, vs), hi = Math.max.apply(null, vs);
+    $(key).querySelector('.range').textContent = 'მინ. ' + lo.toFixed(1) + ' · მაქს. ' + hi.toFixed(1);
+    var pad = Math.max((hi - lo) * 0.15, 0.25); lo -= pad; hi += pad;
+    var t0 = h[0][0], t1 = Math.max(h[h.length - 1][0], t0 + 60000), L = 40, B = ht - 20;
+    var X = function (t) { return L + (t - t0) / (t1 - t0) * (w - L - 4); };
+    var Y = function (v) { return 8 + (hi - v) / (hi - lo) * (B - 8); };
+    x.strokeStyle = '#d8ddd9'; x.lineWidth = 1;
+    [hi, (hi + lo) / 2, lo].forEach(function (v) {
+      x.beginPath(); x.moveTo(L, Y(v)); x.lineTo(w, Y(v)); x.stroke();
+      x.fillText(v.toFixed(1), 0, Y(v) + 4);
+    });
+    var hm = function (t) { return new Date(t).toLocaleTimeString('ka-GE', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }); };
+    x.fillText(hm(t0), L, ht - 3); x.textAlign = 'right'; x.fillText(hm(t1), w, ht - 3);
+    x.strokeStyle = s.color; x.lineWidth = 2; x.lineJoin = 'round'; x.beginPath();
+    h.forEach(function (p, i) {
+      if (!i || p[0] - h[i - 1][0] > 60000) x.moveTo(X(p[0]), Y(p[1])); else x.lineTo(X(p[0]), Y(p[1]));
+    });
+    x.stroke();
+  }
+
+  function render() {
+    var now = Date.now(), msgs = [], newest = 0, lost = false;
+    Object.keys(SENSORS).forEach(function (key) {
+      var s = SENSORS[key], l = last[key], el = $(key), stale = !l || now - l.at > STALE;
+      if (l) { el.querySelector('.num span').textContent = l.v.toFixed(s.digits); newest = Math.max(newest, l.at); }
+      if (stale) lost = true;
+      el.classList.toggle('stale', stale);
+      var lo = key === 'temp' ? cfg.tLo : cfg.hLo, hi = key === 'temp' ? cfg.tHi : cfg.hHi, bad = false;
+      if (cfg.on && !stale) {
+        if (lo !== null && l.v < lo) { msgs.push(s.name + ' დაბალია: ' + l.v.toFixed(1) + s.unit + ' (ზღვარი ' + lo + ')'); bad = true; }
+        if (hi !== null && l.v > hi) { msgs.push(s.name + ' მაღალია: ' + l.v.toFixed(1) + s.unit + ' (ზღვარი ' + hi + ')'); bad = true; }
+      }
+      el.classList.toggle('bad', bad);
+    });
+    var st = $('status'), waiting = !newest && now - started < STALE;
+    if (!lost) { st.textContent = 'პირდაპირი ჩვენება · ' + new Date(newest).toLocaleTimeString('ka-GE', { hourCycle: 'h23' }); st.className = 'good'; }
+    else if (waiting) { st.textContent = connected ? 'ელოდება სენსორს…' : 'უკავშირდება…'; st.className = ''; }
+    else {
+      st.textContent = (connected ? 'სენსორი არ აგზავნის მონაცემს' : 'ინტერნეტთან კავშირი არ არის') +
+        (newest ? ' · ბოლო: ' + new Date(newest).toLocaleTimeString('ka-GE', { hourCycle: 'h23' }) : '');
+      st.className = 'bad';
+      if (cfg.on) msgs.push('სენსორიდან მონაცემი არ მოდის');
+    }
+    var text = msgs.join(' · ');
+    if ($('alarm').textContent !== text) $('alarm').textContent = text;
+    $('alarm').classList.toggle('on', !!text);
+    $('toggle').setAttribute('aria-pressed', cfg.on);
+    $('toggle').textContent = cfg.on ? 'განგაში ჩართულია' : 'განგაშის ჩართვა';
+    return !!text;
+  }
+
+  setInterval(function () { if (render()) beep(); }, 2000);
+  window.addEventListener('resize', function () { draw('temp'); draw('hum'); });
+  draw('temp'); draw('hum'); render();
+  if (document.fonts) document.fonts.ready.then(function () { draw('temp'); draw('hum'); });
+
+  var client = mqtt.connect(BROKER, { reconnectPeriod: 3000, keepalive: 20 });
+  client.on('connect', function () { connected = true; client.subscribe([SENSORS.temp.topic, SENSORS.hum.topic]); render(); });
+  client.on('close', function () { connected = false; });
+  client.on('message', function (topic, msg) {
+    Object.keys(SENSORS).forEach(function (k) { if (SENSORS[k].topic === topic) take(k, msg.toString()); });
+  });
+})();
+</script>
+</body>
+</html>
